@@ -218,6 +218,19 @@ static void xwm_selection_transfer_start_outgoing(
 		WL_EVENT_READABLE, xwm_data_source_read, transfer);
 }
 
+static bool xwm_selection_source_is_xwayland(
+		struct wlr_xwm_selection *selection) {
+	if (selection == &selection->xwm->clipboard_selection) {
+		struct wlr_data_source *source = selection->xwm->seat->selection_source;
+		return source != NULL && data_source_is_xwayland(source);
+	} else if (selection == &selection->xwm->primary_selection) {
+		struct wlr_primary_selection_source *source =
+			selection->xwm->seat->primary_selection_source;
+		return source != NULL && primary_selection_source_is_xwayland(source);
+	}
+	return false;
+}
+
 static struct wl_array *xwm_selection_source_get_mime_types(
 		struct wlr_xwm_selection *selection) {
 	if (selection == &selection->xwm->clipboard_selection) {
@@ -267,6 +280,11 @@ static bool xwm_selection_send_data(struct wlr_xwm_selection *selection,
 	if (!found) {
 		wlr_log(WLR_ERROR, "not sending selection: "
 			"requested an unsupported MIME type %s", mime_type);
+		return false;
+	}
+
+	if (xwm_selection_source_is_xwayland(selection)) {
+		wlr_log(WLR_ERROR, "not sending selection: source is an Xwayland selection");
 		return false;
 	}
 

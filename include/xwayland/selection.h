@@ -22,6 +22,7 @@ struct wlr_xwm_selection_transfer {
 	bool incr;
 	bool flush_property_on_delete;
 	bool property_set;
+	bool targets_sync;
 	struct wl_array source_data;
 	int wl_client_fd;
 	struct wl_event_source *event_source;
@@ -43,6 +44,8 @@ struct wlr_xwm_selection {
 	xcb_window_t window;
 	xcb_window_t owner;
 	xcb_timestamp_t timestamp;
+	bool proxy_claim;
+	bool proxy_release;
 
 	struct wl_list incoming;
 	struct wl_list outgoing;
@@ -51,6 +54,8 @@ struct wlr_xwm_selection {
 struct wlr_xwm_selection_transfer *
 xwm_selection_find_incoming_transfer_by_window(
 	struct wlr_xwm_selection *selection, xcb_window_t window);
+
+void xwm_selection_cancel_targets(struct wlr_xwm_selection *selection);
 
 void xwm_selection_transfer_remove_event_source(
 	struct wlr_xwm_selection_transfer *transfer);

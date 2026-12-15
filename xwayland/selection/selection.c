@@ -263,11 +263,16 @@ void xwm_selection_finish(struct wlr_xwm_selection *selection) {
 
 static void xwm_selection_set_owner(struct wlr_xwm_selection *selection,
 		bool set) {
+	xwm_selection_cancel_targets(selection);
+
 	if (set) {
+		bool already_owner = selection->owner == selection->window;
 		xcb_set_selection_owner(selection->xwm->xcb_conn,
 			selection->window,
 			selection->atom,
 			XCB_TIME_CURRENT_TIME);
+		selection->proxy_claim = !already_owner;
+		selection->proxy_release = false;
 		xwm_schedule_flush(selection->xwm);
 	} else {
 		if (selection->owner == selection->window) {
@@ -276,6 +281,12 @@ static void xwm_selection_set_owner(struct wlr_xwm_selection *selection,
 				selection->atom,
 				selection->timestamp);
 			xwm_schedule_flush(selection->xwm);
+			selection->proxy_claim = false;
+			selection->proxy_release = false;
+		} else if (selection->proxy_claim) {
+			// Wait for the XFixes event confirming our claim, then release
+			// with its timestamp so we cannot clear a newer X11 owner.
+			selection->proxy_release = true;
 		}
 	}
 }

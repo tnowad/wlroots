@@ -55,6 +55,40 @@ xwm_selection_find_incoming_transfer_by_window(
 	return NULL;
 }
 
+void xwm_selection_cancel_targets(struct wlr_xwm_selection *selection) {
+	struct wlr_xwm_selection_transfer *transfer, *tmp;
+	wl_list_for_each_safe(transfer, tmp, &selection->incoming, link) {
+		if (transfer->targets_sync) {
+			xwm_selection_transfer_destroy(transfer);
+		}
+	}
+}
+
+static void xwm_selection_request_targets(
+		struct wlr_xwm_selection *selection, xcb_timestamp_t timestamp) {
+	struct wlr_xwm *xwm = selection->xwm;
+
+	xwm_selection_cancel_targets(selection);
+
+	struct wlr_xwm_selection_transfer *transfer =
+		xwm_selection_transfer_create_incoming(selection);
+	if (!transfer) {
+		wlr_log(WLR_ERROR, "Cannot create TARGETS transfer");
+		return;
+	}
+	transfer->targets_sync = true;
+
+	// Use the transfer's own window so concurrent TARGETS requests have
+	// distinct requestor windows and properties.
+	xcb_convert_selection(xwm->xcb_conn,
+		transfer->incoming_window,
+		selection->atom,
+		xwm->atoms[TARGETS],
+		xwm->atoms[WL_SELECTION],
+		timestamp);
+	xwm_schedule_flush(xwm);
+}
+
 static bool xwm_selection_transfer_get_incoming_selection_property(
 		struct wlr_xwm_selection_transfer *transfer, bool delete) {
 	struct wlr_xwm *xwm = transfer->selection->xwm;
@@ -198,6 +232,14 @@ static void source_send(struct wlr_xwm_selection *selection,
 		const char *requested_mime_type, int fd) {
 	struct wlr_xwm *xwm = selection->xwm;
 
+	if (selection->owner == selection->window) {
+		// The X11 selection is currently backed by a Wayland source. Requesting
+		// it from X11 would loop back into the outgoing selection path.
+		wlr_log(WLR_ERROR, "Cannot send X11 selection owned by our proxy window");
+		close(fd);
+		return;
+	}
+
 	xcb_atom_t *atoms = mime_types_atoms->data;
 	bool found = false;
 	xcb_atom_t mime_type_atom;
@@ -320,12 +362,13 @@ static const struct wlr_primary_selection_source_impl
 };
 
 static bool source_get_targets(struct wlr_xwm_selection *selection,
-		struct wl_array *mime_types, struct wl_array *mime_types_atoms) {
+		xcb_window_t window, struct wl_array *mime_types,
+		struct wl_array *mime_types_atoms) {
 	struct wlr_xwm *xwm = selection->xwm;
 
 	xcb_get_property_cookie_t cookie = xcb_get_property(xwm->xcb_conn,
 		1, // delete
-		selection->window,
+		window,
 		xwm->atoms[WL_SELECTION],
 		XCB_GET_PROPERTY_TYPE_ANY,
 		0, // offset
@@ -399,7 +442,8 @@ static bool source_get_targets(struct wlr_xwm_selection *selection,
 	return true;
 }
 
-static void xwm_selection_get_targets(struct wlr_xwm_selection *selection) {
+static void xwm_selection_get_targets(struct wlr_xwm_selection *selection,
+		xcb_window_t window) {
 	// set the wayland selection to the X11 selection
 	struct wlr_xwm *xwm = selection->xwm;
 
@@ -413,8 +457,8 @@ static void xwm_selection_get_targets(struct wlr_xwm_selection *selection) {
 		source->selection = selection;
 		wl_array_init(&source->mime_types_atoms);
 
-		bool ok = source_get_targets(selection, &source->base.mime_types,
-			&source->mime_types_atoms);
+		bool ok = source_get_targets(selection, window,
+			&source->base.mime_types, &source->mime_types_atoms);
 		if (ok) {
 			wlr_seat_request_set_selection(xwm->seat, NULL, &source->base,
 				wl_display_next_serial(xwm->xwayland->wl_display));
@@ -432,8 +476,8 @@ static void xwm_selection_get_targets(struct wlr_xwm_selection *selection) {
 		source->selection = selection;
 		wl_array_init(&source->mime_types_atoms);
 
-		bool ok = source_get_targets(selection, &source->base.mime_types,
-			&source->mime_types_atoms);
+		bool ok = source_get_targets(selection, window,
+			&source->base.mime_types, &source->mime_types_atoms);
 		if (ok) {
 			wlr_seat_set_primary_selection(xwm->seat, &source->base,
 				wl_display_next_serial(xwm->xwayland->wl_display));
@@ -466,15 +510,31 @@ void xwm_handle_selection_notify(struct wlr_xwm *xwm,
 			xwm_selection_transfer_destroy(transfer);
 		}
 	} else if (event->target == xwm->atoms[TARGETS]) {
+		if (transfer == NULL || !transfer->targets_sync) {
+			wlr_log(WLR_DEBUG, "ignoring stale TARGETS selection notify");
+			return;
+		}
+		if (selection->owner == selection->window ||
+				selection->owner == XCB_WINDOW_NONE) {
+			wlr_log(WLR_DEBUG, "ignoring TARGETS selection notify for "
+				"non-X11 selection owner");
+			xwm_selection_transfer_destroy(transfer);
+			return;
+		}
+
 		// No xwayland surface focused, deny access to clipboard
 		if (xwm->focus_surface == NULL) {
 			wlr_log(WLR_DEBUG, "denying write access to clipboard: "
 				"no xwayland surface focused");
+			xwm_selection_transfer_destroy(transfer);
 			return;
 		}
 
+		xcb_window_t window = transfer->incoming_window;
+		transfer->targets_sync = false;
 		// This sets the Wayland clipboard (by calling wlr_seat_set_selection)
-		xwm_selection_get_targets(selection);
+		xwm_selection_get_targets(selection, window);
+		xwm_selection_transfer_destroy(transfer);
 	} else if (transfer) {
 		xwm_selection_transfer_get_data(transfer);
 	}
@@ -490,6 +550,8 @@ int xwm_handle_xfixes_selection_notify(struct wlr_xwm *xwm,
 	if (selection == NULL) {
 		return 0;
 	}
+
+	xwm_selection_cancel_targets(selection);
 
 	if (event->owner == XCB_WINDOW_NONE) {
 		if (selection->owner != selection->window) {
@@ -524,19 +586,20 @@ int xwm_handle_xfixes_selection_notify(struct wlr_xwm *xwm,
 		// grab the actual timestamp here so we can answer TIMESTAMP conversion
 		// requests correctly.
 		selection->timestamp = event->timestamp;
+		selection->proxy_claim = false;
+		if (selection->proxy_release) {
+			selection->proxy_release = false;
+			xcb_set_selection_owner(xwm->xcb_conn,
+				XCB_WINDOW_NONE,
+				selection->atom,
+				selection->timestamp);
+			xwm_schedule_flush(xwm);
+		}
 		return 1;
 	}
 
 	// doing this will give a selection notify where we actually handle the sync
-	xcb_convert_selection(
-		xwm->xcb_conn,
-		selection->window,
-		selection->atom,
-		xwm->atoms[TARGETS],
-		xwm->atoms[WL_SELECTION],
-		event->timestamp
-	);
-	xwm_schedule_flush(xwm);
+	xwm_selection_request_targets(selection, event->timestamp);
 
 	return 1;
 }
